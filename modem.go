@@ -172,6 +172,10 @@ type Modem struct {
 	mu          sync.Mutex
 	initialized bool
 	inDataMode  bool // true after CONNECT, false after hangup/reset
+	// Peer data read together with the CONNECT line, for the first reads of
+	// the data phase. Its own lock: ModemConn.Read does not hold mu.
+	earlyMu sync.Mutex
+	early   []byte
 
 	// callPending is set at every CONNECT and cleared by PostCallStats. It
 	// is what makes post-call statistics fire once per CALL: Hangup clears

@@ -139,6 +139,7 @@ func (m *Modem) FlushBuffers() error {
 		return errors.New("modem not open")
 	}
 
+	m.keepEarlyData(nil)
 	if err := m.port.ResetInputBuffer(); err != nil {
 		return fmt.Errorf("failed to flush input buffer: %w", err)
 	}

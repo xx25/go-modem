@@ -73,6 +73,8 @@ func main() {
 
 `Dial` and `Answer` return a non-nil `*DialResult` in every case. A call the modem refused (`BUSY`, `NO CARRIER`, `NO DIALTONE`, `NO ANSWER`) is a result with `Success == false` and a nil error. An error means there is no connection for another reason: the port is not open, the command could not be written, no result code came within the timeout, or `CONNECT` arrived and carrier (DCD) did not follow.
 
+Whatever arrives behind the `CONNECT` line comes from the far side, not from the modem: a modem without error correction can deliver the other mailer's greeting in the same read. It is kept and returned by the first reads of `GetConn()`. A call placed or answered with `SendAT` does not go through this: there those bytes are part of the returned response.
+
 After the last two the state of the line is not known — the modem may still be dialling, or connected. `Hangup` does nothing then, because the modem was never recorded as being in a call; use `Reset`, or `Close` and `Open`, before the next call.
 
 `ModemConn.Close` is a no-op: the call ends with `Modem.Hangup`, which returns the modem to command mode ready for the next call. Statistics are not collected on hang-up; call `PostCallStats` after it.

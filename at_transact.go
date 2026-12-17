@@ -47,6 +47,7 @@ func (m *Modem) SendAT(cmd string, timeout time.Duration) (string, error) {
 func (m *Modem) enterDataModeLocked() {
 	m.inDataMode = true
 	m.callPending = true
+	m.keepEarlyData(nil)
 }
 
 // GetLineStats sends the configured line stats command and returns raw response.

@@ -166,6 +166,17 @@ func (c *ModemConn) Read(b []byte) (n int, err error) {
 	if port == nil {
 		return 0, net.ErrClosed
 	}
+	// The peer's first words may have arrived with the CONNECT line. A read
+	// whose deadline has passed, or on a port closed under it, fails below.
+	if deadline := c.loadReadDeadline(); len(b) > 0 && c.modem.forcePort.Load() != nil &&
+		(deadline.IsZero() || time.Now().Before(deadline)) {
+		if n = c.modem.takeEarlyData(b); n > 0 {
+			if c.modem.config.WireTrace {
+				c.modem.debugLogRX(b[:n])
+			}
+			return n, nil
+		}
+	}
 	// Data-phase wire trace: capture every byte that arrives from the peer.
 	// Gated on WireTrace (NOT Debug) because this fires on every read in the
 	// bulk-transfer hot path. debugLogRX is a bounded, allocation-free,

@@ -69,7 +69,7 @@ func (m *Modem) Answer(ringTimeout, connectTimeout, carrierTimeout time.Duration
 		return result, fmt.Errorf("failed to send ATA: %w", err)
 	}
 
-	response, err := m.readDialResponseLocked(connectTimeout)
+	response, early, err := m.readDialResponseLocked(connectTimeout)
 	result.DialTime = time.Since(startTime)
 	if err != nil {
 		result.Error = "timeout"
@@ -82,13 +82,11 @@ func (m *Modem) Answer(ringTimeout, connectTimeout, carrierTimeout time.Duration
 
 	if IsConnectResponse(response) {
 		result.ConnectString = extractConnectLine(response)
-		info := ParseConnectInfo(response)
+		info := ParseConnectInfo(result.ConnectString)
 		result.ConnectSpeed = info.Speed
 		result.ConnectSpeedTX = info.SpeedTX
 		result.ConnectSpeedRX = info.SpeedRX
 		result.Protocol = info.Protocol
-
-		_ = m.port.ResetInputBuffer()
 
 		connectTime := time.Now()
 		if err := m.waitForDCDLocked(carrierTimeout); err != nil {
@@ -98,6 +96,7 @@ func (m *Modem) Answer(ringTimeout, connectTimeout, carrierTimeout time.Duration
 		result.CarrierTime = time.Since(connectTime)
 
 		m.enterDataModeLocked()
+		m.keepEarlyData(early)
 		result.Success = true
 		return result, nil
 	}

@@ -32,6 +32,8 @@ func (m *Modem) Hangup() error {
 		return errors.New("modem not open")
 	}
 
+	// What the peer said with the CONNECT line was for this call only.
+	m.keepEarlyData(nil)
 	if !m.inDataMode {
 		// Already in command mode, nothing to do
 		return nil

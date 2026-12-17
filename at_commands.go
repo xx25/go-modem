@@ -6,6 +6,7 @@ package modem
 import (
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // Common AT commands
@@ -364,7 +365,28 @@ func IsSuccessResponse(response string) bool {
 
 // IsConnectResponse checks if response indicates connection
 func IsConnectResponse(response string) bool {
-	return strings.Contains(response, ResponseConnect)
+	return connectLineAt(response) >= 0
+}
+
+// connectLineAt returns where a CONNECT result line starts, or -1. Only a line
+// of its own counts: the word also ends DISCONNECT in call reports, and starts
+// CONNECTING.
+func connectLineAt(response string) int {
+	for at := 0; at < len(response); {
+		end := strings.IndexAny(response[at:], "\r\n")
+		if end < 0 {
+			end = len(response)
+		} else {
+			end += at
+		}
+		line := strings.TrimLeft(response[at:end], " \t")
+		if rest, ok := strings.CutPrefix(line, ResponseConnect); ok &&
+			(rest == "" || !unicode.IsLetter(rune(rest[0]))) {
+			return end - len(line)
+		}
+		at = end + 1
+	}
+	return -1
 }
 
 // IsFailureResponse checks if response indicates dial failure

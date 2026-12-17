@@ -1,6 +1,7 @@
 package modem
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"strings"
@@ -92,7 +93,7 @@ func (m *Modem) Dial(phone string, dialTimeout, carrierTimeout time.Duration) (*
 	}
 
 	// Wait for response
-	response, err := m.readDialResponseLocked(dialTimeout)
+	response, early, err := m.readDialResponseLocked(dialTimeout)
 	result.DialTime = time.Since(startTime)
 
 	if err != nil {
@@ -109,14 +110,11 @@ func (m *Modem) Dial(phone string, dialTimeout, carrierTimeout time.Duration) (*
 		result.ConnectString = extractConnectLine(response)
 
 		// Parse speed and protocol (including TX/RX for ZyXEL modems)
-		info := ParseConnectInfo(response)
+		info := ParseConnectInfo(result.ConnectString)
 		result.ConnectSpeed = info.Speed
 		result.ConnectSpeedTX = info.SpeedTX
 		result.ConnectSpeedRX = info.SpeedRX
 		result.Protocol = info.Protocol
-
-		// Flush any remaining data after CONNECT line
-		_ = m.port.ResetInputBuffer()
 
 		// Wait for DCD to stabilize
 		connectTime := time.Now()
@@ -129,6 +127,7 @@ func (m *Modem) Dial(phone string, dialTimeout, carrierTimeout time.Duration) (*
 
 		// Mark modem as in data mode
 		m.enterDataModeLocked()
+		m.keepEarlyData(early)
 		result.Success = true
 		return result, nil
 	}
@@ -144,8 +143,107 @@ func (m *Modem) Dial(phone string, dialTimeout, carrierTimeout time.Duration) (*
 	return result, nil
 }
 
-// readDialResponseLocked reads dial response, handling RING counts
-func (m *Modem) readDialResponseLocked(timeout time.Duration) (string, error) {
+const (
+	// connectLineWait bounds the wait for the rest of a CONNECT line whose
+	// first bytes have arrived. The line takes 20 ms at 19200 bit/s.
+	connectLineWait = 500 * time.Millisecond
+	// connectLFWait is how long a line feed may trail the carriage return.
+	connectLFWait = 50 * time.Millisecond
+	// A port read returns only when its buffer is full or its time is up, not
+	// with the first byte: these bound how late an answer is noticed.
+	dialReadSlice    = 100 * time.Millisecond
+	connectReadSlice = 20 * time.Millisecond
+)
+
+// splitConnect divides a dial response at the end of its CONNECT line.
+// Everything behind it came from the peer, not the modem. ended is false while
+// the line is incomplete; lf is true when the line ended in a bare carriage
+// return at the very end, whose line feed may still be on its way.
+func splitConnect(response []byte) (line, rest []byte, ended, lf bool) {
+	at := connectLineAt(string(response))
+	if at < 0 {
+		return response, nil, false, false
+	}
+	end := bytes.IndexAny(response[at:], "\r\n")
+	if end < 0 {
+		return response, nil, false, false
+	}
+	end += at + 1
+	if response[end-1] == '\r' {
+		if end == len(response) {
+			return response, nil, true, true
+		}
+		if response[end] == '\n' {
+			end++
+		}
+	}
+	return response[:end], response[end:], true, false
+}
+
+// finishConnectLocked reads on to the end of a CONNECT line and returns it
+// with the peer data that came along. A modem that hands both over at once,
+// as one without error correction does when the far mailer greets right away,
+// would otherwise lose that greeting. ok is false when the line turns out to
+// be another word after all; response then holds all that was read.
+func (m *Modem) finishConnectLocked(response []byte) (line string, early, read []byte, ok bool) {
+	buf := make([]byte, 256)
+	deadline := time.Now().Add(connectLineWait)
+	waitingLF := false
+
+	_ = m.port.SetReadTimeout(int(connectReadSlice / time.Millisecond))
+	for {
+		head, rest, ended, lf := splitConnect(response)
+		if ended && !lf {
+			if len(rest) > 0 {
+				m.debugLog("peer data with CONNECT: %q", rest)
+			}
+			return string(head), append([]byte(nil), rest...), response, true
+		}
+		if connectLineAt(string(response)) < 0 {
+			return "", nil, response, false
+		}
+		if lf && !waitingLF {
+			waitingLF = true
+			if until := time.Now().Add(connectLFWait); until.Before(deadline) {
+				deadline = until
+			}
+		}
+		if !time.Now().Before(deadline) {
+			return string(response), nil, response, true
+		}
+		n, err := m.port.Read(buf)
+		if n > 0 {
+			response = append(response, buf[:n]...)
+		} else if err != nil {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+}
+
+// keepEarlyData holds peer data read together with the CONNECT line until the
+// data phase asks for it; nil forgets what a previous call left.
+func (m *Modem) keepEarlyData(data []byte) {
+	m.earlyMu.Lock()
+	m.early = data
+	m.earlyMu.Unlock()
+}
+
+// takeEarlyData moves held data into b and reports how much.
+func (m *Modem) takeEarlyData(b []byte) int {
+	m.earlyMu.Lock()
+	defer m.earlyMu.Unlock()
+	n := copy(b, m.early)
+	m.early = m.early[n:]
+	if len(m.early) == 0 {
+		m.early = nil
+	}
+	return n
+}
+
+// readDialResponseLocked reads dial response, handling RING counts. For a
+// CONNECT it returns the response up to the end of that line, and apart from
+// it any peer data read along.
+func (m *Modem) readDialResponseLocked(timeout time.Duration) (string, []byte, error) {
 	deadline := time.Now().Add(timeout)
 	var response []byte
 	buf := make([]byte, 256)
@@ -156,7 +254,7 @@ func (m *Modem) readDialResponseLocked(timeout time.Duration) (string, error) {
 		if remaining < 100*time.Millisecond {
 			remaining = 100 * time.Millisecond
 		}
-		readTimeout := 2000 // 2 second read chunks
+		readTimeout := int(dialReadSlice / time.Millisecond)
 		if int(remaining.Milliseconds()) < readTimeout {
 			readTimeout = int(remaining.Milliseconds())
 		}
@@ -170,10 +268,14 @@ func (m *Modem) readDialResponseLocked(timeout time.Duration) (string, error) {
 
 			// Check for terminal responses
 			if IsConnectResponse(resp) {
-				return resp, nil
+				line, early, read, ok := m.finishConnectLocked(response)
+				if ok {
+					return line, early, nil
+				}
+				response, resp = read, string(read)
 			}
 			if failed, _ := IsFailureResponse(resp); failed {
-				return resp, nil
+				return resp, nil, nil
 			}
 			// RING means still ringing - continue waiting
 		}
@@ -183,10 +285,14 @@ func (m *Modem) readDialResponseLocked(timeout time.Duration) (string, error) {
 			if len(response) > 0 {
 				resp := string(response)
 				if IsConnectResponse(resp) {
-					return resp, nil
+					line, early, read, ok := m.finishConnectLocked(response)
+					if ok {
+						return line, early, nil
+					}
+					response, resp = read, string(read)
 				}
 				if failed, _ := IsFailureResponse(resp); failed {
-					return resp, nil
+					return resp, nil, nil
 				}
 			}
 			time.Sleep(50 * time.Millisecond)
@@ -194,29 +300,22 @@ func (m *Modem) readDialResponseLocked(timeout time.Duration) (string, error) {
 	}
 
 	if len(response) > 0 {
-		return string(response), nil
+		return string(response), nil, nil
 	}
-	return "", errors.New("timeout waiting for dial response")
+	return "", nil, errors.New("timeout waiting for dial response")
 }
 
 // extractConnectLine extracts the CONNECT line from modem response
 func extractConnectLine(response string) string {
-	lines := strings.Split(response, "\n")
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "CONNECT") {
-			return line
-		}
+	at := connectLineAt(response)
+	if at < 0 {
+		return ""
 	}
-	// Try with \r as line separator
-	lines = strings.Split(response, "\r")
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "CONNECT") {
-			return line
-		}
+	line := response[at:]
+	if end := strings.IndexAny(line, "\r\n"); end >= 0 {
+		line = line[:end]
 	}
-	return ""
+	return strings.TrimSpace(line)
 }
 
 // waitForDCDLocked waits for DCD (Data Carrier Detect) to go high.
